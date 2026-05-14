@@ -28,64 +28,61 @@ function setCache(name) {
   } catch {}
 }
 
-// Returns a proxy object so callers can do:
-//   const model = getGeminiModel(apiKey);  ← no await needed
-//   const result = await model.generateContent(prompt);
 export const getGeminiModel = (apiKey) => {
   const genAI = new GoogleGenerativeAI(apiKey);
+  const quotaFailed = new Set();
 
-  const doGenerate = async (prompt, attemptNo = 0) => {
+  const tryModel = async (name, prompt, networkAttempt = 0) => {
+    const model = genAI.getGenerativeModel({ model: name });
+    try {
+      const result = await model.generateContent(prompt);
+      setCache(name);
+      return result;
+    } catch (err) {
+      const msg = (err.message || '').toLowerCase();
+
+      if (msg.includes('api key') || msg.includes('api_key_invalid') ||
+          msg.includes('401') || msg.includes('403')) {
+        throw new Error('API anahtarı geçersiz. Profil ekranından kontrol edin.');
+      }
+
+      if (msg.includes('429') || msg.includes('quota')) {
+        quotaFailed.add(name);
+        try { localStorage.removeItem(CACHE_KEY); } catch {}
+        return null;
+      }
+
+      if (msg.includes('404') || msg.includes('not found') ||
+          msg.includes('model_not_found') || msg.includes('invalid_argument')) {
+        return null;
+      }
+
+      if ((msg.includes('fetch') || msg.includes('network') || msg.includes('failed')) && networkAttempt < 2) {
+        await new Promise(r => setTimeout(r, 1200 * (networkAttempt + 1)));
+        return tryModel(name, prompt, networkAttempt + 1);
+      }
+
+      return null;
+    }
+  };
+
+  const doGenerate = async (prompt) => {
     const cached = getCached();
     const order = cached
       ? [cached, ...PREFERRED_MODELS.filter(m => m !== cached)]
-      : PREFERRED_MODELS;
-
-    let lastErr;
+      : [...PREFERRED_MODELS];
 
     for (const name of order) {
+      if (quotaFailed.has(name)) continue;
       try {
-        const model = genAI.getGenerativeModel({ model: name });
-        const result = await model.generateContent(prompt);
-        setCache(name);
-        return result;
+        const result = await tryModel(name, prompt);
+        if (result) return result;
       } catch (err) {
-        lastErr = err;
-        const msg = (err.message || '').toLowerCase();
-
-        // Auth fail → abort immediately
-        if (
-          msg.includes('api key') || msg.includes('api_key_invalid') ||
-          msg.includes('401') || msg.includes('403')
-        ) {
-          throw new Error('API anahtarı geçersiz. Profil ekranından kontrol edin.');
-        }
-
-        // Model not found / quota → try next model
-        if (
-          msg.includes('404') || msg.includes('not found') ||
-          msg.includes('model_not_found') || msg.includes('invalid_argument')
-        ) {
-          continue;
-        }
-
-        // Rate limit → wait & retry whole list once
-        if ((msg.includes('429') || msg.includes('quota')) && attemptNo < 1) {
-          await new Promise(r => setTimeout(r, 2500));
-          return doGenerate(prompt, 1);
-        }
-
-        // Network error → short wait, retry once
-        if ((msg.includes('fetch') || msg.includes('network') || msg.includes('failed')) && attemptNo < 2) {
-          await new Promise(r => setTimeout(r, 1200 * (attemptNo + 1)));
-          return doGenerate(prompt, attemptNo + 1);
-        }
-
-        // Unknown → try next model anyway
-        continue;
+        throw err;
       }
     }
 
-    // Last resort: discover model via API list
+    // Last resort: discover via API, skip quota-failed models
     try {
       const res = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`
@@ -93,21 +90,26 @@ export const getGeminiModel = (apiKey) => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error?.message || 'API anahtarı geçersiz.');
 
-      const found = data.models?.find(
-        m => m.name.includes('gemini') &&
-             m.supportedGenerationMethods?.includes('generateContent')
+      const candidates = (data.models || []).filter(m =>
+        m.name.includes('gemini') &&
+        m.supportedGenerationMethods?.includes('generateContent') &&
+        !quotaFailed.has(m.name.replace('models/', ''))
       );
-      if (found) {
-        const discovered = found.name.replace('models/', '');
-        setCache(discovered);
-        const model = genAI.getGenerativeModel({ model: discovered });
-        return model.generateContent(prompt);
+
+      for (const m of candidates) {
+        const name = m.name.replace('models/', '');
+        try {
+          const result = await tryModel(name, prompt);
+          if (result) return result;
+        } catch (err) {
+          throw err;
+        }
       }
     } catch (e) {
       if (e.message?.includes('anahtarı')) throw e;
     }
 
-    throw lastErr || new Error('Yapay zeka isteği başarısız. Lütfen tekrar deneyin.');
+    throw new Error('Tüm yapay zeka modelleri şu an kullanılamıyor. Lütfen daha sonra tekrar dene.');
   };
 
   return { generateContent: doGenerate };
